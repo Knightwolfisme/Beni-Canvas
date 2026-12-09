@@ -37,7 +37,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [canvasIdInput]);
 
-  const { doc, status, webrtcPeerCount, peers, broadcastCursor } = useWebrtcYjsProvider(canvasId, userName, color);
+  const { doc, status, relayConnected, peers, broadcastCursor } = useWebrtcYjsProvider(canvasId, userName, color);
 
   const spawnEntity = (type: 'robot' | 'lambda' | 'k8s') => {
     const yEntities = doc.getMap<Y.Map<unknown>>('entities');
@@ -82,12 +82,14 @@ export default function App() {
     status === 'disconnected'
       ? 'Offline'
       : status === 'connecting'
-        ? 'Connecting P2P...'
+        ? 'Connecting Relay...'
         : peerCount > 0
-          ? webrtcPeerCount > 0
-            ? `P2P Mesh (${peerCount} remote)`
-            : `Live Sync (${peerCount} ${peerCount === 1 ? 'peer' : 'peers'})`
-          : 'P2P Ready (Solo)';
+          ? relayConnected
+            ? `Relay Live (${peerCount} ${peerCount === 1 ? 'peer' : 'peers'})`
+            : `Local Tabs (${peerCount} ${peerCount === 1 ? 'peer' : 'peers'})`
+          : relayConnected
+            ? 'Relay Ready (Solo)'
+            : 'Local Only';
 
   return (
     <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: '#090d16' }}>
