@@ -9,10 +9,17 @@ import mqtt, { MqttClient } from 'mqtt';
 const AWARENESS_THROTTLE_MS = 66; // ~15Hz
 const HEARTBEAT_MS = 12_000;
 const PEER_STALE_MS = 35_000;
-const RELAY_FAILOVER_MS = 4_000;
-const MQTT_BROKERS = [
-  'wss://broker.emqx.io:8084/mqtt',
-  'wss://broker.hivemq.com:8884/mqtt',
+const MAX_SEEN_IDS = 300;
+
+interface BrokerConfig {
+  url: string;
+  username?: string;
+  password?: string;
+}
+
+const MQTT_BROKERS: BrokerConfig[] = [
+  { url: 'wss://public.cloud.shiftr.io', username: 'public', password: 'public' },
+  { url: 'wss://broker.emqx.io:8084/mqtt' },
 ];
 
 export interface PeerCursor {
@@ -24,10 +31,10 @@ export interface PeerCursor {
 export type SyncStatus = 'connecting' | 'connected' | 'disconnected';
 
 type WireMessage =
-  | { t: 'hello'; s: number; sync1: string; aw: string }
-  | { t: 'sync'; s: number; d: string }
-  | { t: 'aw'; s: number; d: string }
-  | { t: 'bye'; s: number };
+  | { id: string; t: 'hello'; s: number; sync1: string; aw: string }
+  | { id: string; t: 'sync'; s: number; d: string }
+  | { id: string; t: 'aw'; s: number; d: string }
+  | { id: string; t: 'bye'; s: number };
 
 type BcMessage =
   | { type: 'sync'; senderClientId: number; data: Uint8Array }
@@ -176,71 +183,81 @@ export function useWebrtcYjsProvider(canvasId: string, userName: string, color: 
       postBc({ type: 'query-awareness', senderClientId: doc.clientID });
     }
 
-    // 2. Cross-laptop & cross-network sync via MQTT over WSS (port 443/8084 TLS)
+    // 2. Cross-laptop & cross-network sync via parallel MQTT WSS relays (port 443 + port 8084)
     const topic = `beni-canvas/knightwolfisme/v1/${encodeURIComponent(roomName)}`;
-    let activeClient: MqttClient | null = null;
-    let isSubscribed = false;
-    let brokerIndex = 0;
-    let failoverTimer: number | null = null;
+    const clients: { client: MqttClient; subscribed: boolean }[] = [];
+    const seenIds: string[] = [];
+    const seenIdSet = new Set<string>();
+    let seq = 0;
 
-    const publishWire = (msg: WireMessage) => {
-      if (!activeClient || !activeClient.connected || !isSubscribed) return;
-      activeClient.publish(topic, JSON.stringify(msg), { qos: 0 });
+    const nextMsgId = () => `${doc.clientID}-${++seq}-${Math.random().toString(36).slice(2, 6)}`;
+
+    const markSeen = (id: string): boolean => {
+      if (seenIdSet.has(id)) return false;
+      seenIdSet.add(id);
+      seenIds.push(id);
+      if (seenIds.length > MAX_SEEN_IDS) {
+        const oldest = seenIds.shift();
+        if (oldest) seenIdSet.delete(oldest);
+      }
+      return true;
     };
 
-    const connectToBroker = (index: number) => {
+    const updateRelayStatus = () => {
       if (cancelled) return;
-      brokerIndex = index;
-      isSubscribed = false;
+      const anyConnected = clients.some((entry) => entry.subscribed && entry.client.connected);
+      setRelayConnected(anyConnected);
+      setStatus(anyConnected || bc ? 'connected' : 'connecting');
+    };
 
-      if (activeClient) {
-        activeClient.removeAllListeners();
-        activeClient.end(true);
-        activeClient = null;
+    const publishWire = (msg: WireMessage) => {
+      const payload = JSON.stringify(msg);
+      for (const entry of clients) {
+        if (entry.subscribed && entry.client.connected) {
+          entry.client.publish(topic, payload, { qos: 0 });
+        }
       }
+    };
 
-      const brokerUrl = MQTT_BROKERS[index % MQTT_BROKERS.length];
-      const client = mqtt.connect(brokerUrl, {
+    const publishToEntry = (entry: { client: MqttClient; subscribed: boolean }, msg: WireMessage) => {
+      if (entry.subscribed && entry.client.connected) {
+        entry.client.publish(topic, JSON.stringify(msg), { qos: 0 });
+      }
+    };
+
+    for (const broker of MQTT_BROKERS) {
+      const client = mqtt.connect(broker.url, {
         clientId: `beni-${doc.clientID}-${Math.random().toString(16).slice(2, 8)}`,
+        username: broker.username,
+        password: broker.password,
         clean: true,
         connectTimeout: 8_000,
-        reconnectPeriod: 3_000,
+        reconnectPeriod: 4_000,
         keepalive: 25,
         will: {
           topic,
-          payload: JSON.stringify({ t: 'bye', s: doc.clientID }) as unknown as Buffer,
+          payload: JSON.stringify({ id: nextMsgId(), t: 'bye', s: doc.clientID }) as unknown as Buffer,
           qos: 0,
           retain: false,
         },
       });
-      activeClient = client;
-
-      if (failoverTimer !== null) {
-        window.clearTimeout(failoverTimer);
-      }
-      failoverTimer = window.setTimeout(() => {
-        if (!cancelled && activeClient === client && !client.connected && index + 1 < MQTT_BROKERS.length) {
-          connectToBroker(index + 1);
-        }
-      }, RELAY_FAILOVER_MS);
+      const entry = { client, subscribed: false };
+      clients.push(entry);
 
       client.on('connect', () => {
-        if (cancelled || activeClient !== client) return;
-        if (failoverTimer !== null) {
-          window.clearTimeout(failoverTimer);
-          failoverTimer = null;
-        }
+        if (cancelled) return;
         client.subscribe(topic, { qos: 0 }, (err) => {
-          if (cancelled || activeClient !== client) return;
+          if (cancelled) return;
           if (err) {
-            setRelayConnected(false);
+            entry.subscribed = false;
+            updateRelayStatus();
             return;
           }
-          isSubscribed = true;
-          setRelayConnected(true);
-          setStatus('connected');
+          entry.subscribed = true;
+          updateRelayStatus();
 
-          publishWire({
+          publishToEntry(entry, {
+            id: nextMsgId(),
             t: 'hello',
             s: doc.clientID,
             sync1: uint8ToBase64(encodeSyncStep1(doc)),
@@ -250,25 +267,28 @@ export function useWebrtcYjsProvider(canvasId: string, userName: string, color: 
       });
 
       client.on('close', () => {
-        if (cancelled || activeClient !== client) return;
-        isSubscribed = false;
-        setRelayConnected(false);
-        setStatus(bc ? 'connected' : 'connecting');
+        if (cancelled) return;
+        entry.subscribed = false;
+        updateRelayStatus();
+      });
+
+      client.on('offline', () => {
+        if (cancelled) return;
+        entry.subscribed = false;
+        updateRelayStatus();
       });
 
       client.on('error', () => {
-        if (cancelled || activeClient !== client) return;
-        if (!client.connected && brokerIndex + 1 < MQTT_BROKERS.length) {
-          connectToBroker(brokerIndex + 1);
-        }
+        // Ignore single-broker errors when parallel brokers are available.
       });
 
       client.on('message', (_recvTopic, rawPayload) => {
-        if (cancelled || activeClient !== client) return;
+        if (cancelled) return;
         try {
           const text = new TextDecoder().decode(toUint8(rawPayload));
           const msg = JSON.parse(text) as WireMessage;
           if (!msg || typeof msg.s !== 'number' || msg.s === doc.clientID) return;
+          if (msg.id && !markSeen(msg.id)) return;
 
           remoteLastSeen.set(msg.s, Date.now());
 
@@ -282,14 +302,15 @@ export function useWebrtcYjsProvider(canvasId: string, userName: string, color: 
                 'mqtt'
               );
               if (encoding.length(reply) > 0) {
-                publishWire({ t: 'sync', s: doc.clientID, d: uint8ToBase64(encoding.toUint8Array(reply)) });
+                publishWire({ id: nextMsgId(), t: 'sync', s: doc.clientID, d: uint8ToBase64(encoding.toUint8Array(reply)) });
               }
             }
-            publishWire({ t: 'sync', s: doc.clientID, d: uint8ToBase64(encodeSyncStep1(doc)) });
+            publishWire({ id: nextMsgId(), t: 'sync', s: doc.clientID, d: uint8ToBase64(encodeSyncStep1(doc)) });
             if (msg.aw) {
               awarenessProtocol.applyAwarenessUpdate(awareness, base64ToUint8(msg.aw), 'mqtt');
             }
             publishWire({
+              id: nextMsgId(),
               t: 'aw',
               s: doc.clientID,
               d: uint8ToBase64(awarenessProtocol.encodeAwarenessUpdate(awareness, [doc.clientID])),
@@ -303,7 +324,7 @@ export function useWebrtcYjsProvider(canvasId: string, userName: string, color: 
               'mqtt'
             );
             if (encoding.length(reply) > 0) {
-              publishWire({ t: 'sync', s: doc.clientID, d: uint8ToBase64(encoding.toUint8Array(reply)) });
+              publishWire({ id: nextMsgId(), t: 'sync', s: doc.clientID, d: uint8ToBase64(encoding.toUint8Array(reply)) });
             }
           } else if (msg.t === 'aw' && msg.d) {
             awarenessProtocol.applyAwarenessUpdate(awareness, base64ToUint8(msg.d), 'mqtt');
@@ -315,15 +336,13 @@ export function useWebrtcYjsProvider(canvasId: string, userName: string, color: 
           // Ignore malformed relay packets.
         }
       });
-    };
-
-    connectToBroker(0);
+    }
 
     const handleDocUpdate = (update: Uint8Array, origin: unknown) => {
       if (origin === 'bc' || origin === 'mqtt') return;
       const frame = encodeDocUpdate(update);
       postBc({ type: 'sync', senderClientId: doc.clientID, data: frame });
-      publishWire({ t: 'sync', s: doc.clientID, d: uint8ToBase64(frame) });
+      publishWire({ id: nextMsgId(), t: 'sync', s: doc.clientID, d: uint8ToBase64(frame) });
     };
 
     const handleAwarenessUpdate = (
@@ -336,13 +355,13 @@ export function useWebrtcYjsProvider(canvasId: string, userName: string, color: 
       if (changedClients.length === 0) return;
       const update = awarenessProtocol.encodeAwarenessUpdate(awareness, changedClients);
       postBc({ type: 'awareness', senderClientId: doc.clientID, data: update });
-      publishWire({ t: 'aw', s: doc.clientID, d: uint8ToBase64(update) });
+      publishWire({ id: nextMsgId(), t: 'aw', s: doc.clientID, d: uint8ToBase64(update) });
     };
 
     const heartbeatTimer = window.setInterval(() => {
       const awUpdate = awarenessProtocol.encodeAwarenessUpdate(awareness, [doc.clientID]);
       postBc({ type: 'awareness', senderClientId: doc.clientID, data: awUpdate });
-      publishWire({ t: 'aw', s: doc.clientID, d: uint8ToBase64(awUpdate) });
+      publishWire({ id: nextMsgId(), t: 'aw', s: doc.clientID, d: uint8ToBase64(awUpdate) });
 
       const now = Date.now();
       const staleIds: number[] = [];
@@ -359,7 +378,7 @@ export function useWebrtcYjsProvider(canvasId: string, userName: string, color: 
 
     const handleBeforeUnload = () => {
       postBc({ type: 'bye', senderClientId: doc.clientID });
-      publishWire({ t: 'bye', s: doc.clientID });
+      publishWire({ id: nextMsgId(), t: 'bye', s: doc.clientID });
     };
 
     doc.on('update', handleDocUpdate);
@@ -371,9 +390,6 @@ export function useWebrtcYjsProvider(canvasId: string, userName: string, color: 
       cancelled = true;
       window.removeEventListener('beforeunload', handleBeforeUnload);
       window.clearInterval(heartbeatTimer);
-      if (failoverTimer !== null) {
-        window.clearTimeout(failoverTimer);
-      }
       doc.off('update', handleDocUpdate);
       awareness.off('update', handleAwarenessUpdate);
 
@@ -386,11 +402,10 @@ export function useWebrtcYjsProvider(canvasId: string, userName: string, color: 
       postBc({ type: 'bye', senderClientId: doc.clientID });
       bc?.close();
 
-      publishWire({ t: 'bye', s: doc.clientID });
-      if (activeClient) {
-        activeClient.removeAllListeners();
-        activeClient.end(true);
-        activeClient = null;
+      publishWire({ id: nextMsgId(), t: 'bye', s: doc.clientID });
+      for (const entry of clients) {
+        entry.client.removeAllListeners();
+        entry.client.end(true);
       }
     };
   }, [doc, awareness, canvasId, userName, color]);
