@@ -17,6 +17,7 @@ export default function App() {
   const [canvasIdInput, setCanvasIdInput] = useState<string>(getInitialCanvasId);
   const [canvasId, setCanvasId] = useState<string>(canvasIdInput);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [userName] = useState<string>(() => `Operator-${Math.floor(Math.random() * 900 + 100)}`);
   const [color] = useState<string>(() => COLORS[Math.floor(Math.random() * COLORS.length)]);
 
@@ -104,6 +105,18 @@ export default function App() {
             aria-label="Room ID"
             style={{ width: 180, padding: '6px 10px', borderRadius: 6, border: '1px solid #374151', background: '#030712', color: '#f9fafb', fontSize: 12 }}
           />
+          <button
+            onClick={() => {
+              const url = new URL(window.location.href);
+              url.searchParams.set('canvasId', canvasId || 'mission-control-1');
+              void navigator.clipboard?.writeText(url.toString());
+              setCopiedLink(true);
+              window.setTimeout(() => setCopiedLink(false), 1800);
+            }}
+            style={btnStyle('#38bdf8')}
+          >
+            {copiedLink ? 'Copied!' : 'Copy Invite Link'}
+          </button>
         </div>
         <div style={{ display: 'flex', gap: 14, fontSize: 12, alignItems: 'center' }}>
           <span>Sync: <strong style={{ color: '#38bdf8' }}>{syncLabel}</strong></span>
